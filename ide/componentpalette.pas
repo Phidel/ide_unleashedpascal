@@ -1,1157 +1,345 @@
-{
- /***************************************************************************
-                          componentpalette.pas
-                          --------------------
+{ Part of the Unleashed Pascal IDE
+  Copyright (c) 2026 Unleashed Pascal Contributors <https://unleashedpascal.org>
+  License: MPL-2.0
 
+  This Source Code Form is subject to the terms of the Mozilla Public License,
+  v. 2.0. If a copy of the MPL was not distributed with this file, You can
+  obtain one at https://mozilla.org/MPL/2.0/.
 
- ***************************************************************************/
+  These notices must be kept in copies and modified versions (MPL-2.0 sec. 3.1);
+  add yours below. }
 
- ***************************************************************************
- *                                                                         *
- *   This source is free software; you can redistribute it and/or modify   *
- *   it under the terms of the GNU General Public License as published by  *
- *   the Free Software Foundation; either version 2 of the License, or     *
- *   (at your option) any later version.                                   *
- *                                                                         *
- *   This code is distributed in the hope that it will be useful, but      *
- *   WITHOUT ANY WARRANTY; without even the implied warranty of            *
- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU     *
- *   General Public License for more details.                              *
- *                                                                         *
- *   A copy of the GNU General Public License is available on the World    *
- *   Wide Web at <http://www.gnu.org/copyleft/gpl.html>. You can also      *
- *   obtain it by writing to the Free Software Foundation,                 *
- *   Inc., 51 Franklin Street - Fifth Floor, Boston, MA 02110-1335, USA.   *
- *                                                                         *
- ***************************************************************************
+unit CommandPalette;
 
-  Author: Mattias Gaertner, Juha Manninen
-
-  Abstract:
-   The implementation of the component palette.
-   Supports reordering of pages and components by user settings in environment options.
-}
-unit ComponentPalette;
-
-{$mode objfpc}{$H+}
+{$mode unleashed}
 
 interface
 
 uses
-  Classes, SysUtils, AVL_Tree,
-  // LCL
-  Controls, Forms, Graphics, ComCtrls, Buttons, Menus, ExtCtrls, ImgList,
-  // LazUtils
-  LazFileUtils, LazFileCache, LazLoggerBase, AvgLvlTree,
-  // BuildIntf
-  ComponentReg,
-  // IdeIntf
-  FormEditingIntf, LazIDEIntf, IDEImagesIntf, PropEdits,
-  // IDE
-  MainBase, LazarusIDEStrConsts, DesignerProcs, PackageDefs, EnvGuiOptions;
-
-const
-  CompPalSelectionToolBtnPrefix = 'PaletteSelectBtn';
-  CompPaletteCompBtnPrefix = 'PaletteBtn';
+  Classes, SysUtils, Types, Controls, Graphics, Forms, StdCtrls, ActnList, Menus, LCLType, ControlPaint, PopupWindow;
 
 type
+  TCommandPalette = class;
 
-  { TPaletteComponent }
+  // a command the palette offers; the action or the handler runs it
+  TCommandEvent = procedure(Sender: TObject; const name: string; tag: PtrInt) of object;
+  TCollectCommandsEvent = procedure(Sender: TObject; names: TStrings) of object;
 
-  TPaletteComponent = class(TPkgComponent)
-  protected
-    function InheritsFromControl: boolean; override;
-  public
-    function HasIcon: boolean;
-    function ImageIndex: TImageIndex;
-    class function Images: TCustomImageList;
-  end;
+  { TCommandPalette }
 
-  { TComponentPage }
-
-  TComponentPage = class(TBaseComponentPage)
+  // a popup with a search box over the actions of an action list and the
+  // commands added by hand: the shortcut opens it, typing filters, Enter
+  // runs the command under the bar
+  TCommandPalette = class(TComponent)
   private
-    fPageComponent: TCustomPage;
-    fSelectButton: TComponent;
-    fBtnIndex: integer;
-    fRegComps: TRegisteredCompList;   // Reference to components.
-    fGuiCreated: Boolean;
-    procedure ReAlignButtons;
-    procedure RemoveSheet;
-    procedure InsertVisiblePage(aCompNames: TRegisteredCompList);
-    procedure CreateSelectionButton(aButtonUniqueName: string; aScrollBox: TScrollBox);
-    procedure CreateOrDelButton(aComp: TpaletteComponent;
-      aButtonUniqueName: string; aScrollBox: TScrollBox);
-    procedure CreateButtons;
+    FActionList: TCustomActionList;
+    FShortCut: TShortCut;
+    FWidth, FMaxVisible: integer;
+    FPlaceholder: string;
+    FShowShortcuts, FShowCategories: boolean;
+    FCommands: TStringList; // name = tag
+    FFont: TFont;
+    FForm: TDropPopup;
+    FEdit: TEdit;
+    FList: TListBox;
+    FOnExecute: TCommandEvent;
+    FOnCollect: TCollectCommandsEvent;
+    procedure setActionList(value: TCustomActionList);
+    procedure setFont(value: TFont);
+    procedure fontChanged(Sender: TObject);
+    procedure keyBefore(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure buildForm;
+    procedure fill;
+    procedure editChange(Sender: TObject);
+    procedure editKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure listClick(Sender: TObject);
+    procedure listDraw(Control: TWinControl; Index: Integer; ARect: TRect; State: TOwnerDrawState);
+    procedure formDismiss(Sender: TObject);
+    procedure run;
+    function matches(const name, typed: string): boolean;
   protected
+    procedure Notification(AComponent: TComponent; Operation: TOperation); override;
   public
-    constructor Create(const ThePageName: string);
+    constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
-    function GetScrollBox: TScrollBox;
-  public
-    property PageComponent: TCustomPage read fPageComponent write fPageComponent;
-    property SelectButton: TComponent read fSelectButton write fSelectButton;
+    procedure Show;
+    procedure Hide;
+    // a command without an action; OnExecute gets its name and tag
+    procedure AddCommand(const name: string; tag: PtrInt = 0);
+    procedure ClearCommands;
+    function Visible: boolean;
+  published
+    property ActionList: TCustomActionList read FActionList write setActionList;
+    // opens the palette from any window of the application
+    property ShortCut: TShortCut read FShortCut write FShortCut default 0;
+    property Width: integer read FWidth write FWidth default 480;
+    property MaxVisible: integer read FMaxVisible write FMaxVisible default 10;
+    property Placeholder: string read FPlaceholder write FPlaceholder;
+    property ShowShortcuts: boolean read FShowShortcuts write FShowShortcuts default true;
+    property ShowCategories: boolean read FShowCategories write FShowCategories default true;
+    // font of the search box where the command is typed
+    property Font: TFont read FFont write setFont;
+    // a command picked; the actions run themselves before this
+    property OnExecute: TCommandEvent read FOnExecute write FOnExecute;
+    // more names to offer, collected every time the palette opens
+    property OnCollect: TCollectCommandsEvent read FOnCollect write FOnCollect;
   end;
-
-  { TComponentPalette }
-
-  TComponentPalette = class(TBaseComponentPalette)
-    PalettePopupMenu: TPopupMenu;
-    PopupMenu: TPopupMenu;
-    OpenPackageMenuItem: TMenuItem;
-    OpenUnitMenuItem: TMenuItem;
-    procedure ActivePageChanged(Sender: TObject);
-    procedure OnScrollBoxResize(Sender: TObject);
-    procedure OpenPackageClicked(Sender: TObject);
-    procedure OpenUnitClicked(Sender: TObject);
-    procedure ComponentListClicked(Sender: TObject);
-    procedure OptionsClicked(Sender: TObject);
-    procedure PalettePopupMenuPopup(Sender: TObject);
-    procedure PopupMenuPopup(Sender: TObject);
-  private
-    // Generics TFPGMap<> is bocus, being actually a sorted list, slow adding items.
-    // Instead use a tree container as Map<TComponentClass,TSpeedButton>.
-    fComponentButtons: TPointerToPointerTree;
-    // Visual container for tabs
-    FPageControl: TPageControl;
-    FOnOpenPackage: TNotifyEvent;
-    FOnOpenUnit: TNotifyEvent;
-    FOnChangeActivePage: TNotifyEvent;
-    fSelectButtonIcon: TCustomBitmap;
-    fUpdatingPageControl: boolean;
-    fUpdateLock: integer;
-    // Used by UpdateNoteBookButtons
-    fOldActivePage: TTabSheet;
-    fVisiblePageIndex: integer;
-    procedure ClearButtons;
-    function FindCompByButton(Button: TSpeedButton): TRegisteredComponent;
-    function FindPkgCompByButton(Button: TComponent): TPkgComponent;
-    function IndexOfPageComponent(AComponent: TComponent): integer;
-    procedure ReAlignButtons(aSheet: TCustomPage);
-    procedure UpdateNoteBookButtons(ForceUpdateAll: Boolean);
-    procedure RemoveUnneededPage(aSheet: TCustomPage);
-    procedure SetPageControl(const AValue: TPageControl);
-    procedure SelectionToolClick(Sender: TObject);
-    procedure ComponentBtnMouseDown(Sender: TObject; Button: TMouseButton;
-      Shift: TShiftState; {%H-}X, {%H-}Y: Integer);
-    procedure ComponentBtnMouseUp(Sender: TObject; {%H-}Button: TMouseButton;
-      {%H-}Shift: TShiftState; {%H-}X, {%H-}Y: Integer);
-    procedure ComponentBtnDblClick(Sender: TObject);
-    procedure OnPageMouseWheel(Sender: TObject; {%H-}Shift: TShiftState;
-      WheelDelta: Integer; {%H-}MousePos: TPoint; var Handled: Boolean);
-    procedure CreatePopupMenu;
-    procedure UnselectAllButtons;
-    procedure GetUnregisteredIcon(var ImageList: TCustomImageList; var ImageIndex: TImageIndex);
-    function GetSelectButtonIcon: TCustomBitmap;
-    function SelectAButton(Button: TSpeedButton): boolean;
-    procedure ComponentWasAdded({%H-}ALookupRoot, {%H-}AComponent: TComponent;
-                                {%H-}ARegisteredComponent: TRegisteredComponent);
-    procedure SelectionWasChanged;
-  protected
-    procedure DoChange; override;
-  public
-    constructor Create;
-    destructor Destroy; override;
-    procedure GetNonVisualCompIcon(Sender: TObject;
-      AComponent: TComponent; var ImageList: TCustomImageList; var ImageIndex: TImageIndex);
-    procedure BeginUpdate; override;
-    procedure EndUpdate; override;
-    function IsUpdateLocked: boolean;
-    procedure Update(ForceUpdateAll: Boolean); override;
-  public
-    property PageControl: TPageControl read FPageControl write SetPageControl;
-    property OnOpenPackage: TNotifyEvent read FOnOpenPackage write FOnOpenPackage;
-    property OnOpenUnit: TNotifyEvent read FOnOpenUnit write FOnOpenUnit;
-    property OnChangeActivePage: TNotifyEvent read FOnChangeActivePage write FOnChangeActivePage;
-  end;
-
-  TOptionsClickEvent = Procedure();
-
-var
-  OnOptionsClick: TOptionsClickEvent;
-
-function CompareControlsWithTag(Control1, Control2: Pointer): integer;
-
 
 implementation
 
-{$R ../images/components_images.res}
-{$DEFINE USE_PageIndex}
+uses
+  Math, LCLProc;
 
-const
-  OVERVIEW_PANEL_WIDTH = 20;
+{ TCommandPalette }
 
-function CompareControlsWithTag(Control1, Control2: Pointer): integer;
-var
-  Ctrl1: TControl absolute Control1;
-  Ctrl2: TControl absolute Control2;
+constructor TCommandPalette.Create(AOwner: TComponent);
 begin
-  if Ctrl1.Tag>Ctrl2.Tag then
-    Result:=1
-  else if Ctrl1.Tag<Ctrl2.Tag then
-    Result:=-1
-  else
-    Result:=0;
+  inherited Create(AOwner);
+  FWidth := 480;
+  FMaxVisible := 10;
+  FPlaceholder := 'Type a command';
+  FShowShortcuts := true;
+  FShowCategories := true;
+  FCommands := TStringList.Create;
+  FFont := TFont.Create;
+  FFont.OnChange := @fontChanged;
+  if not (csDesigning in ComponentState) then Application.AddOnKeyDownBeforeHandler(@keyBefore);
 end;
 
-{ TPaletteComponent }
-
-function TPaletteComponent.InheritsFromControl: boolean;
+destructor TCommandPalette.Destroy;
 begin
-  Result:=ComponentClass.InheritsFrom(TControl);
-end;
-
-function TPaletteComponent.HasIcon: boolean;
-begin
-  Result:=RealPage.PageName<>'';
-end;
-
-function TPaletteComponent.ImageIndex: TImageIndex;
-begin
-  Result := IDEImages.GetImageIndex(ComponentClass.UnitName+'.'+ComponentClass.ClassName, 24);
-  if Result<0 then
-    Result := IDEImages.GetImageIndex(ComponentClass.ClassName, 24);
-  if Result=-1 then
-    Result := IDEImages.GetImageIndex('default', 24);
-end;
-
-class function TPaletteComponent.Images: TCustomImageList;
-begin
-  Result := IDEImages.Images_24;
-end;
-
-{ TComponentPage }
-
-constructor TComponentPage.Create(const ThePageName: string);
-begin
-  inherited Create(ThePageName);
-end;
-
-destructor TComponentPage.Destroy;
-begin
-  FreeAndNil(fSelectButton);
-  FreeAndNil(fPageComponent);
+  if not (csDesigning in ComponentState) then Application.RemoveOnKeyDownBeforeHandler(@keyBefore);
+  FCommands.Free;
+  FFont.Free;
+  FForm.Free;
   inherited Destroy;
 end;
 
-function TComponentPage.GetScrollBox: TScrollBox;
+procedure TCommandPalette.keyBefore(Sender: TObject; var Key: Word; Shift: TShiftState);
 begin
-  if Assigned(PageComponent) and (PageComponent.ComponentCount > 0)
-  and (PageComponent.Components[0] is TScrollBox) then
-    Result := TScrollBox(PageComponent.Components[0])
-  else
-    Result := Nil;
+  if (FShortCut = 0) or (Key = 0) then exit;
+  if KeyToShortCut(Key, Shift) <> FShortCut then exit;
+  Key := 0;
+  if Visible then Hide else Show;
 end;
 
-function IsSelectionToolBtn(aControl: TControl): boolean;
+// -- the commands ----------------------
+
+procedure TCommandPalette.AddCommand(const name: string; tag: PtrInt);
 begin
-  Result:=(aControl is TSpeedButton)
-    and (LeftStr(aControl.Name,length(CompPalSelectionToolBtnPrefix))=CompPalSelectionToolBtnPrefix);
+  FCommands.Values[name] := IntToStr(tag);
 end;
 
-procedure TComponentPage.ReAlignButtons;
-var
-  Pal: TComponentPalette;
-  CurButton: TSpeedButton;
-  ButtonTree: TAVLTree;
-  Node: TAVLTreeNode;
-  ScrollBox: TScrollBox;
-  buttonx, MaxBtnPerRow, i, ComponentPaletteBtnWidthScaled,
-    ComponentPaletteBtnHeightScaled: integer;
+procedure TCommandPalette.ClearCommands;
 begin
-  if (PageComponent=Nil) or (PageComponent.ComponentCount=0)
-  or not (PageComponent.Components[0] is TScrollBox) then
-    exit;
-  if not fGuiCreated then begin
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPage.ReAlignButtons, ', PageName, ', calling CreateButtons']);
-    {$ENDIF}
-    CreateButtons;         // Delayed creation of buttons at startup.
-  end;
-  Pal := TComponentPalette(Palette);
-  if Pal.PageControl<>nil then
-    Pal.PageControl.DisableAutoSizing{$IFDEF DebugDisableAutoSizing}('TComponentPage.ReAlignButtons'){$ENDIF};
-  ComponentPaletteBtnWidthScaled := Pal.PageControl.Scale96ToForm(ComponentPaletteBtnWidth);
-  ComponentPaletteBtnHeightScaled := Pal.PageControl.Scale96ToForm(ComponentPaletteBtnHeight);
-  ButtonTree:=nil;
+  FCommands.Clear;
+end;
+
+function TCommandPalette.matches(const name, typed: string): boolean;
+begin
+  if typed = '' then exit(true);
+  var lowerName := LowerCase(name);
+  // every typed word has to be somewhere in the name
+  for var w in LowerCase(typed).Split([' '], TStringSplitOptions.ExcludeEmpty) do if Pos(w, lowerName) = 0 then exit(false);
+  result := true;
+end;
+
+// the list holds what fits the typed text: actions as objects, plain
+// commands with a nil object and their name
+procedure TCommandPalette.fill;
+begin
+  var typed := Trim(FEdit.Text);
+  FList.Items.BeginUpdate;
   try
-    ScrollBox:=TScrollBox(PageComponent.Components[0]);
-    ButtonTree:=TAVLTree.Create(@CompareControlsWithTag);
-    for i:=0 to ScrollBox.ControlCount-1 do begin
-      CurButton:=TSpeedbutton(ScrollBox.Controls[i]);
-      if IsSelectionToolBtn(CurButton) then continue;
-      if (CurButton is TSpeedButton) and CurButton.Visible then
-        ButtonTree.Add(CurButton);
+    FList.Items.Clear;
+    if FActionList <> nil then
+      for var i := 0 to FActionList.ActionCount-1 do begin
+        var action := FActionList.Actions[i];
+        if not (action is TCustomAction) then continue;
+        var custom := TCustomAction(action);
+        if not custom.Visible or not custom.Enabled or (custom.Caption = '') then continue;
+        var name := StripHotkey(custom.Caption);
+        if matches(name+' '+custom.Category, typed) then FList.Items.AddObject(name, custom);
+      end;
+    for var i := 0 to FCommands.Count-1 do
+      if matches(FCommands.Names[i], typed) then FList.Items.AddObject(FCommands.Names[i], nil);
+    var extra := TStringList.Create;
+    try
+      if Assigned(FOnCollect) then FOnCollect(self, extra);
+      for var i := 0 to extra.Count-1 do if matches(extra[i], typed) then FList.Items.AddObject(extra[i], nil);
+    finally
+      extra.Free;
     end;
-    if ButtonTree.Count=0 then exit;
-
-    ButtonX:= ((ComponentPaletteBtnWidthScaled*3) div 2) + 2;
-
-    {$IFDEF VerboseComponentPalette}
-    if PageComponent.Caption = CompPalVerbPgName then
-      DebugLn(['TComponentPage.ReAlignButtons',
-        ' ButtonTree.Count=',ButtonTree.Count,
-        ' ScrollBox.ControlCount=',ScrollBox.ControlCount,
-        ' ScrollBox.Bounds=',dbgs(ScrollBox.BoundsRect),
-        ' VertScrollBar.Size=',ScrollBox.VertScrollBar.Size,
-        ' ClientSizeWithoutBar=',ScrollBox.VertScrollBar.ClientSizeWithoutBar,
-        ' IsScrollBarVisible=',ScrollBox.VertScrollBar.IsScrollBarVisible,
-        ' HorzScrollBar.Size=',ScrollBox.HorzScrollBar.Size,
-        ' Page=',ScrollBox.HorzScrollBar.Page,
-        ' Range=',ScrollBox.HorzScrollBar.Range,
-        ' IsScrollBarVisible=',ScrollBox.HorzScrollBar.IsScrollBarVisible
-        ]);
-    {$ENDIF}
-
-    MaxBtnPerRow:=((ScrollBox.VertScrollBar.ClientSizeWithoutBar - ButtonX) div ComponentPaletteBtnWidthScaled);
-
-    // If we need to wrap, make sure we have space for the scrollbar
-    if MaxBtnPerRow < ButtonTree.Count then
-      MaxBtnPerRow:=((ScrollBox.VertScrollBar.ClientSizeWithBar - ButtonX) div ComponentPaletteBtnWidthScaled);
-    //debugln(['TComponentPage.ReAlignButtons MaxBtnPerRow=',MaxBtnPerRow,' ButtonTree.Count=',ButtonTree.Count,' ',ButtonX + MaxBtnPerRow * ComponentPaletteBtnWidthScaled]);
-    if MaxBtnPerRow<1 then MaxBtnPerRow:=1;
-
-    i:=0;
-    Node:=ButtonTree.FindLowest;
-    while Node<>nil do begin
-      CurButton:=TSpeedbutton(Node.Data);
-      CurButton.SetBounds(ButtonX + (i mod MaxBtnPerRow) * ComponentPaletteBtnWidthScaled,
-                          (i div MaxBtnPerRow) * ComponentPaletteBtnHeightScaled,
-                          CurButton.Width, CurButton.Height);
-      {$IFDEF VerboseComponentPalette}
-      if PageComponent.Caption = CompPalVerbPgName then
-        DebugLn(['TComponentPage.ReAlignButtons ',CurButton.Name,' ',dbgs(CurButton.BoundsRect)]);
-      {$ENDIF}
-      inc(i);
-      Node:=ButtonTree.FindSuccessor(Node);
-    end;
-    PageComponent.Invalidate;
   finally
-    if Pal.PageControl<>nil then
-      Pal.PageControl.EnableAutoSizing{$IFDEF DebugDisableAutoSizing}('TComponentPage.ReAlignButtons'){$ENDIF};
-    FreeAndNil(ButtonTree);
+    FList.Items.EndUpdate;
   end;
+  if FList.Items.Count > 0 then FList.ItemIndex := 0;
+  var rows := Min(Max(FList.Items.Count, 1), Max(FMaxVisible, 1));
+  FForm.ClientHeight := FEdit.Top+FEdit.Height+ControlPaint.scaled(FForm, 6) + rows*FList.ItemHeight+ControlPaint.scaled(FForm, 8);
 end;
 
-procedure TComponentPage.RemoveSheet;
-var
-  Btn: TSpeedButton;
+// -- the window ----------------------
+
+procedure TCommandPalette.buildForm;
 begin
-  Btn:=TSpeedButton(SelectButton);
-  if Btn<>nil then begin
-    SelectButton:=nil;
-    Application.ReleaseComponent(Btn);
-    Btn.Visible:=false;
-  end;
-  PageComponent:=nil;
+  if FForm <> nil then exit;
+  FForm := TDropPopup.Create(nil);
+  FForm.Color := clWindow;
+  FForm.OnDismiss := @formDismiss;
+  FEdit := TEdit.Create(FForm);
+  FEdit.Parent := FForm;
+  FEdit.Font.Assign(FFont);
+  FEdit.TextHint := FPlaceholder;
+  FEdit.OnChange := @editChange;
+  FEdit.OnKeyDown := @editKeyDown;
+  FList := TListBox.Create(FForm);
+  FList.Parent := FForm;
+  FList.BorderStyle := bsNone;
+  FList.Style := lbOwnerDrawFixed;
+  FList.OnClick := @listClick;
+  FList.OnDrawItem := @listDraw;
+  FList.TabStop := false;
 end;
 
-procedure TComponentPage.InsertVisiblePage(aCompNames: TRegisteredCompList);
-var
-  Pal: TComponentPalette;
-  TabIndex: Integer;
-  PanelRight: TPanel;
-  BtnRight: TSpeedButton;
-  TabControl: TCustomTabControl;
+procedure TCommandPalette.Show;
 begin
-  if not Visible then begin
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPalette.InsertVisiblePage: Not inserting Page=', PageName]);
-    {$ENDIF}
+  if csDesigning in ComponentState then exit;
+  buildForm;
+  FEdit.Font.Assign(FFont);
+  var pad := ControlPaint.scaled(FForm, 8);
+  FForm.ClientWidth := ControlPaint.scaled(FForm, FWidth);
+
+  FEdit.HandleNeeded;
+  var editWidth := 0;
+  var editHeight := 0;
+  FEdit.GetPreferredSize(editWidth, editHeight, true);
+  FEdit.SetBounds(pad, pad, FForm.ClientWidth-pad*2, editHeight);
+
+  FList.ItemHeight := FForm.Canvas.TextHeight('Hg')+ControlPaint.scaled(FForm, 10);
+  FList.SetBounds(pad, FEdit.Top+FEdit.Height+ControlPaint.scaled(FForm, 6), FForm.ClientWidth-pad*2, 0);
+  FEdit.Text := '';
+  fill;
+  FList.SetBounds(FList.Left, FList.Top, FList.Width, FForm.ClientHeight-FList.Top-pad);
+  // over the active window, a fifth of the way down
+  var host := Screen.ActiveForm;
+  if host = nil then host := Application.MainForm;
+  var area := if host <> nil then host.BoundsRect else Screen.PrimaryMonitor.WorkareaRect;
+  var left := (area.Left+area.Right-FForm.Width) div 2;
+  var top := area.Top+(area.Height-FForm.Height) div 5;
+  FForm.ShowAt(nil, Rect(left, top, left+FForm.Width, top+FForm.Height));
+  FEdit.SetFocus;
+end;
+
+procedure TCommandPalette.Hide;
+begin
+  if (FForm <> nil) and FForm.Visible then FForm.Close;
+end;
+
+function TCommandPalette.Visible: boolean;
+begin
+  result := (FForm <> nil) and FForm.Visible;
+end;
+
+procedure TCommandPalette.formDismiss(Sender: TObject);
+begin
+  Hide;
+end;
+
+procedure TCommandPalette.editChange(Sender: TObject);
+begin
+  fill;
+  FList.SetBounds(FList.Left, FList.Top, FList.Width, FForm.ClientHeight-FList.Top-ControlPaint.scaled(FForm, 8));
+end;
+
+procedure TCommandPalette.editKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+begin
+  var n := FList.Items.Count;
+  match Key of
+    VK_DOWN: if n > 0 then FList.ItemIndex := (FList.ItemIndex+1) mod n;
+    VK_UP: if n > 0 then FList.ItemIndex := (FList.ItemIndex+n-1) mod n;
+    VK_NEXT: if n > 0 then FList.ItemIndex := Min(FList.ItemIndex+Max(FMaxVisible, 1), n-1);
+    VK_PRIOR: if n > 0 then FList.ItemIndex := Max(FList.ItemIndex-Max(FMaxVisible, 1), 0);
+    VK_RETURN: run;
+    VK_ESCAPE: Hide;
+  else
     exit;
   end;
-  fRegComps := aCompNames;
-  Pal := TComponentPalette(Palette);
-  TabControl := TCustomTabControl(Pal.FPageControl);
-  if PageComponent=nil then
-  begin
-    // insert a new PageControl page
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPalette.InsertVisiblePage: Inserting Page=', PageName,
-             ', at index=', Pal.fVisiblePageIndex]);
-    {$ENDIF}
-    {$IFDEF USE_PageIndex}
-    TabIndex:= TabControl.Pages.Add(PageName);
-    PageComponent := Pal.FPageControl.Page[TabIndex];
-    PageComponent.PageIndex := Pal.fVisiblePageIndex;
-    {$ELSE}
-    TabControl.Pages.Insert(Pal.fVisiblePageIndex, PageName);
-    PageComponent := Pal.FPageControl.Page[Pal.fVisiblePageIndex];
-    {$ENDIF}
-    with TScrollBox.Create(PageComponent) do begin
-      Align := alClient;
-      BorderStyle := bsNone;
-      BorderWidth := 0;
-      HorzScrollBar.Visible := false;
-      {$IFDEF LCLCarbon}
-      // carbon has not implemented turning scrollbars on and off
-      VertScrollBar.Visible := false;
-      AutoScroll:=false;
-      {$ENDIF}
-      VertScrollBar.Increment := PageComponent.Scale96ToForm(ComponentPaletteBtnHeight);
-      VertScrollBar.Tracking := True;
-      Parent := PageComponent;
-    end;
-    PanelRight := TPanel.Create(PageComponent);
-    with PanelRight do
-    begin
-      Align := alRight;
-      Caption := '';
-      BevelOuter := bvNone;
-      Visible := True; // EnvironmentOptions.IDESpeedButtonsVisible;
-      Parent := PageComponent;
-      Width := Scale96ToForm(OVERVIEW_PANEL_WIDTH);
-      OnMouseWheel := @Pal.OnPageMouseWheel;
-    end;
-    BtnRight:=TSpeedButton.Create(PageComponent);
-    with BtnRight do
-    begin
-      IDEImages.AssignImage(BtnRight, 'SelCompPage');
-      Flat := True;
-      Hint := lisClickToSelectPalettePage;
-      ShowHint := True;
-      OnMouseDown := @MainIDE.SelComponentPageButtonMouseDown;
-      OnClick := @MainIDE.SelComponentPageButtonClick;
-      OnMouseWheel := @Pal.OnPageMouseWheel;
-      Parent := PanelRight;
-      SetBounds(Scale96ToForm(2), Scale96ToForm(1), Scale96ToForm(16), Scale96ToForm(16));
-    end;
-  end
-  else begin
-    // move to the right position
-    {$IFDEF USE_PageIndex}
-      {$IFDEF VerboseComponentPalette}
-      DebugLn(['TComponentPalette.InsertVisiblePage: Page=', PageName,
-               ' setting PageIndex from ', PageComponent.PageIndex , ' to ', Pal.fVisiblePageIndex]);
-      {$ENDIF}
-    PageComponent.PageIndex := Pal.fVisiblePageIndex;
-    {$ELSE}
-    TabIndex := PageComponent.PageIndex;
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPalette.InsertVisiblePage: Start moving Page=', PageName,
-             ' from ', TabIndex, ' to ', Pal.fVisiblePageIndex]);
-    {$ENDIF}
-    if (TabIndex<>Pal.fVisiblePageIndex)
-    and (Pal.fVisiblePageIndex < TabControl.Pages.Count) then
-    begin
-      {$IFDEF VerboseComponentPalette}
-      if {PageName = CompPalVerbPgName} true then
-        DebugLn(['TComponentPalette.InsertVisiblePage: Moving Page=', PageName,
-                 ' from ', TabIndex, ' to ', Pal.fVisiblePageIndex]);
-      {$ENDIF}
-      TabControl.Pages.Move(TabIndex, Pal.fVisiblePageIndex);
-    end;
-    {$ENDIF}
+  Key := 0;
+end;
+
+procedure TCommandPalette.listClick(Sender: TObject);
+begin
+  run;
+end;
+
+procedure TCommandPalette.run;
+begin
+  var i := FList.ItemIndex;
+  if i < 0 then exit;
+  var name := FList.Items[i];
+  var action := FList.Items.Objects[i];
+  Hide;
+  var tag: PtrInt := 0;
+  if action is TCustomAction then begin
+    tag := TCustomAction(action).Tag;
+    TCustomAction(action).Execute;
+  end else if FCommands.IndexOfName(name) >= 0 then tag := StrToIntDef(FCommands.Values[name], 0);
+  if Assigned(FOnExecute) then FOnExecute(self, name, tag);
+end;
+
+procedure TCommandPalette.listDraw(Control: TWinControl; Index: Integer; ARect: TRect; State: TOwnerDrawState);
+begin
+  var canvas := FList.Canvas;
+  var selected := odSelected in State;
+  canvas.Brush.Style := bsSolid;
+  canvas.Brush.Color := if selected then ColorToRGB(clHighlight) else ColorToRGB(clWindow);
+  canvas.FillRect(ARect);
+  canvas.Brush.Style := bsClear;
+  applyTextQuality(canvas);
+  var pad := ControlPaint.scaled(FForm, 8);
+  var action := FList.Items.Objects[Index];
+  var right := ARect.Right-pad;
+  canvas.Font.Color := if selected then ColorToRGB(clHighlightText) else ColorToRGB(clGrayText);
+  canvas.Font.Style := [];
+  if FShowShortcuts and (action is TCustomAction) and (TCustomAction(action).ShortCut <> 0) then begin
+    var keys := ShortCutToText(TCustomAction(action).ShortCut);
+    canvas.TextOut(right-canvas.TextWidth(keys), ARect.Top+(ARect.Height-canvas.TextHeight(keys)) div 2, keys);
+    right -= canvas.TextWidth(keys)+pad;
   end;
-  inc(Pal.fVisiblePageIndex);
-end;
-
-procedure TComponentPage.CreateSelectionButton(aButtonUniqueName: string; aScrollBox: TScrollBox);
-var
-  Pal: TComponentPalette;
-  Btn: TSpeedButton;
-begin
-  if Assigned(SelectButton) then Exit;
-  Pal := TComponentPalette(Palette);
-  if Pal=nil then
-    debugln(['TComponentPage.CreateSelectionButton missing Palette']);
-  Btn := TSpeedButton.Create(nil);
-  SelectButton:=Btn;
-  IDEImages.AssignImage(Btn, 'tmouse');
-  with Btn do begin
-    Name := CompPalSelectionToolBtnPrefix + aButtonUniqueName;
-    OnClick := @Pal.SelectionToolClick;
-    OnMouseWheel := @Pal.OnPageMouseWheel;
-    Flat := True;
-    GroupIndex:= 1;
-    Down := True;
-    Hint := lisSelectionTool;
-    ShowHint := EnvironmentGuiOpts.ShowHintsForComponentPalette;
-    SetBounds(0,0,aScrollBox.Scale96ToForm(ComponentPaletteBtnWidth),aScrollBox.Scale96ToForm(ComponentPaletteBtnHeight));
-    Parent := aScrollBox;
+  var x := ARect.Left+pad;
+  if FShowCategories and (action is TCustomAction) and (TCustomAction(action).Category <> '') then begin
+    var cat := TCustomAction(action).Category+': ';
+    canvas.TextOut(x, ARect.Top+(ARect.Height-canvas.TextHeight(cat)) div 2, cat);
+    x += canvas.TextWidth(cat);
   end;
+  canvas.Font.Color := if selected then ColorToRGB(clHighlightText) else ColorToRGB(clWindowText);
+  var name := FList.Items[Index];
+  canvas.TextRect(Rect(x, ARect.Top, right, ARect.Bottom), x, ARect.Top+(ARect.Height-canvas.TextHeight(name)) div 2, name);
+  canvas.Brush.Style := bsSolid;
 end;
 
-procedure TComponentPage.CreateOrDelButton(aComp: TpaletteComponent; aButtonUniqueName: string;
-  aScrollBox: TScrollBox);
-var
-  Pal: TComponentPalette;
-  CompCls: TComponentClass;
-  Btn: TSpeedButton;
+procedure TCommandPalette.Notification(AComponent: TComponent; Operation: TOperation);
 begin
-  Pal := TComponentPalette(Palette);
-  CompCls := aComp.ComponentClass;
-  Btn := TSpeedButton(Pal.fComponentButtons[CompCls]);
-  if aComp.Visible then
-  begin
-    inc(fBtnIndex);
-    if Btn=nil then
-    begin
-      Btn := TSpeedButton.Create(nil);
-      Pal.fComponentButtons[CompCls] := Btn;
-      Btn.Name := CompPaletteCompBtnPrefix + aButtonUniqueName + CompCls.ClassName;
-      // Left and Top will be set in ReAlignButtons.
-      Btn.SetBounds(Btn.Left, Btn.Top,
-                    aScrollBox.Scale96ToForm(ComponentPaletteBtnWidth),
-                    aScrollBox.Scale96ToForm(ComponentPaletteBtnHeight));
-      Btn.Images := aComp.Images;
-      Btn.ImageIndex := aComp.ImageIndex;
-      Btn.GroupIndex := 1;
-      Btn.Flat := true;
-      Btn.OnMouseDown := @Pal.ComponentBtnMouseDown;
-      Btn.OnMouseUp := @Pal.ComponentBtnMouseUp;
-      Btn.OnDblClick := @Pal.ComponentBtnDblClick;
-      Btn.OnMouseWheel := @Pal.OnPageMouseWheel;
-      Btn.ShowHint := EnvironmentGuiOpts.ShowHintsForComponentPalette;
-      Btn.Hint := CompCls.ClassName + sLineBreak +
-        '(' + aComp.ComponentClass.UnitName+', '+aComp.PkgFile.LazPackage.Name + ')';
-      Btn.PopupMenu:=Pal.PopupMenu;
-      {$IFDEF VerboseComponentPalette}
-      if aComp.RealPage.PageName = CompPalVerbPgName then
-        DebugLn(['TComponentPalette.CreateOrDelButton Created Button: ',CompCls.ClassName,' ',Btn.Name]);
-      {$ENDIF}
-    end else
-    begin
-      {$IFDEF VerboseComponentPalette}
-      if aComp.RealPage.PageName = CompPalVerbPgName then
-        DebugLn(['TComponentPalette.CreateOrDelButton Keep Button: ',CompCls.ClassName,' ',Btn.Name,' ',DbgSName(Btn.Parent)]);
-      {$ENDIF}
-    end;
-    Btn.Parent := aScrollBox;
-    Btn.Tag:=fBtnIndex;
-  end
-  else if Btn<>nil then
-  begin
-    {$IFDEF VerboseComponentPalette}
-    if aComp.RealPage.PageName = CompPalVerbPgName then
-      DebugLn(['TComponentPalette.CreateOrDelButton Destroy Button: ',CompCls.ClassName,' ',Btn.Name]);
-    {$ENDIF}
-    Application.ReleaseComponent(Btn);
-    Pal.fComponentButtons.Remove(CompCls);
-    Btn.Visible:=false;
-  end;
+  inherited Notification(AComponent, Operation);
+  if (Operation = opRemove) and (AComponent = FActionList) then FActionList := nil;
 end;
 
-procedure TComponentPage.CreateButtons;
-// Create speedbuttons for every visible component
-var
-  ScrollBox: TScrollBox;
-  Comp: TPaletteComponent;
-  i: Integer;
+procedure TCommandPalette.setFont(value: TFont);
 begin
-  if not Visible then Exit;
-  ScrollBox := GetScrollBox;
-  Assert(Assigned(ScrollBox), 'CreateButtons: ScrollBox not assigned.');
-  ScrollBox.OnResize := @TComponentPalette(Palette).OnScrollBoxResize;
-  ScrollBox.OnMouseWheel := @TComponentPalette(Palette).OnPageMouseWheel;
-  {$IFDEF VerboseComponentPalette}
-  if PageName = CompPalVerbPgName then
-    DebugLn(['TComponentPalette.CreateButtons PAGE="',PageName,'", PageIndex=',PageComponent.PageIndex]);
-  {$ENDIF}
-  // create selection button
-  CreateSelectionButton(IntToStr(FIndex), ScrollBox);
-  // create component buttons and delete unneeded ones
-  fBtnIndex := 0;
-  Assert(Assigned(fRegComps), 'TComponentPage.CreateButtons: fCompNames is not assigned.');
-  for i := 0 to fRegComps.Count-1 do begin
-    Comp := TPaletteComponent(fRegComps[i]);
-    if Assigned(Comp) then
-      CreateOrDelButton(Comp, Format('%d_%d_',[FIndex,i]), ScrollBox);
-  end;
-  fGuiCreated := True;
+  FFont.Assign(value);
 end;
 
-{ TComponentPalette }
-
-procedure TComponentPalette.ActivePageChanged(Sender: TObject);
+procedure TCommandPalette.fontChanged(Sender: TObject);
 begin
-  if (FPageControl=nil) or fUpdatingPageControl then exit;
-  if (Selected<>nil)
-  and (TComponentPage(Selected.RealPage).PageComponent=FPageControl.ActivePage) then exit;
-  {$IFDEF VerboseComponentPalette}
-  DebugLn('TComponentPalette.ActivePageChanged: Calling ReAlignButtons, setting Selected:=nil.');
-  {$ENDIF}
-  ReAlignButtons(FPageControl.ActivePage);
-  Selected:=nil;
-
-  if MainIDE.IDEStarted and Assigned(FOnChangeActivePage) then
-    FOnChangeActivePage(Sender);
+  if FEdit <> nil then FEdit.Font.Assign(FFont);
 end;
 
-procedure TComponentPalette.OnScrollBoxResize(Sender: TObject);
+procedure TCommandPalette.setActionList(value: TCustomActionList);
 begin
-  if MainIDE.IDEStarted and (TControl(Sender).Parent is TCustomPage) then
-  begin
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPalette.OnScrollBoxResize Calling ReAlignButtons, IDEStarted=', MainIDE.IDEStarted]);
-    {$ENDIF}
-    ReAlignButtons(TCustomPage(TControl(Sender).Parent));
-  end;
+  if FActionList = value then exit;
+  if FActionList <> nil then FActionList.RemoveFreeNotification(self);
+  FActionList := value;
+  if FActionList <> nil then FActionList.FreeNotification(self);
 end;
-
-procedure TComponentPalette.OpenPackageClicked(Sender: TObject);
-var
-  PkgComponent: TPkgComponent;
-begin
-  PkgComponent:=FindPkgCompByButton(PopupMenu.PopupComponent);
-  if (PkgComponent=nil) or (PkgComponent.PkgFile=nil)
-  or (PkgComponent.PkgFile.LazPackage=nil) then exit;
-  if Assigned(OnOpenPackage) then
-    OnOpenPackage(PkgComponent.PkgFile.LazPackage);
-end;
-
-procedure TComponentPalette.OpenUnitClicked(Sender: TObject);
-var
-  PkgComponent: TPkgComponent;
-begin
-  PkgComponent:=FindPkgCompByButton(PopupMenu.PopupComponent);
-  if (PkgComponent=nil) or (PkgComponent.PkgFile=nil)
-  or (PkgComponent.PkgFile.LazPackage=nil) then exit;
-  if Assigned(OnOpenUnit) then
-    OnOpenUnit(PkgComponent);
-end;
-
-procedure TComponentPalette.ComponentListClicked(Sender: TObject);
-begin
-  MainIDE.DoShowComponentList;
-end;
-
-procedure TComponentPalette.OptionsClicked(Sender: TObject);
-begin
-  if Assigned(OnOptionsClick) then
-    OnOptionsClick();
-end;
-
-procedure TComponentPalette.PalettePopupMenuPopup(Sender: TObject);
-begin
-  ;
-end;
-
-procedure TComponentPalette.PopupMenuPopup(Sender: TObject);
-var
-  PkgComponent: TPkgComponent;
-  APackage: TLazPackage;
-  UnitFilename: String;
-  ShownFilename: String;
-begin
-  PkgComponent:=FindPkgCompByButton(PopupMenu.PopupComponent);
-  APackage:=nil;
-  if (PkgComponent<>nil) and (PkgComponent.PkgFile<>nil) then
-    APackage:=PkgComponent.PkgFile.LazPackage;
-  if APackage=nil then begin
-    OpenPackageMenuItem.Visible:=false;
-    OpenUnitMenuItem.Visible:=false;
-  end else begin
-    OpenPackageMenuItem.Caption:=Format(lisCPOpenPackage, [APackage.IDAsString]);
-    OpenPackageMenuItem.Visible:=true;
-    ShownFilename:=PkgComponent.PkgFile.Filename;
-    UnitFilename:=PkgComponent.PkgFile.GetFullFilename;
-    if not FileExistsCached(UnitFilename) then begin
-      UnitFilename:=LazarusIDE.FindSourceFile(ExtractFilename(UnitFilename),
-                                              APackage.Directory,[]);
-      if FileExistsUTF8(UnitFilename) then
-        UnitFilename:=ShownFilename;
-    end;
-    OpenUnitMenuItem.Caption:=Format(lisCPOpenUnit, [ShownFilename]);
-    OpenUnitMenuItem.Visible:=true;
-    OpenUnitMenuItem.Enabled:=FileExistsCached(UnitFilename);
-  end;
-end;
-
-procedure TComponentPalette.SetPageControl(const AValue: TPageControl);
-var
-  miCompList,
-  miOptions: TMenuItem;
-begin
-  if FPageControl=AValue then exit;
-  ClearButtons;
-  FPageControl:=AValue;
-  if FPageControl<>nil then begin
-    FPageControl.OnChange:=@ActivePageChanged;
-    if PalettePopupMenu=nil then begin
-      PalettePopupMenu:=TPopupMenu.Create(nil);
-      PalettePopupMenu.OnPopup:=@PalettePopupMenuPopup;
-      PalettePopupMenu.Name:='PalettePopupMenu';
-
-      // menuitem: Component List
-      PalettePopupMenu.Images := IDEImages.Images_16;
-      miCompList:=TMenuItem.Create(PalettePopupMenu);
-      with miCompList do begin
-        Name:='ComponentListMenuItem';
-        Caption:=lisCompPalComponentList;
-        OnClick:=@ComponentListClicked;
-        ImageIndex := IDEImages.LoadImage('menu_view_components');
-      end;
-      PalettePopupMenu.Items.Add(miCompList);
-
-      // menuitem Options
-      miOptions:=TMenuItem.Create(PalettePopupMenu);
-      with miOptions do begin
-        Name:='OptionsMenuItem';
-        Caption:=lisMenuGeneralOptions;
-        OnClick:=@OptionsClicked;
-        ImageIndex := IDEImages.LoadImage('menu_environment_options');
-      end;
-      PalettePopupMenu.Items.Add(miOptions);
-    end;
-    FPageControl.PopupMenu:=PalettePopupMenu;
-  end;
-  {$IFDEF VerboseComponentPalette}
-  DebugLn(['TComponentPalette.SetPageControl, calling UpdateNoteBookButtons, ', AValue]);
-  {$ENDIF}
-end;
-
-procedure TComponentPalette.SelectionToolClick(Sender: TObject);
-begin
-  SelectAButton(TSpeedButton(Sender));
-  if Assigned(OnClassSelected) then
-    OnClassSelected(Self);
-end;
-
-procedure TComponentPalette.ComponentBtnMouseDown(Sender: TObject; Button: TMouseButton;
-  Shift: TShiftState; X, Y: Integer);
-begin
-  if Button=mbLeft then
-  begin
-    if ssShift in Shift then
-      SelectionMode := csmMulty
-    else
-      SelectionMode := csmSingle;
-    SelectAButton(TSpeedButton(Sender));
-    if Assigned(OnClassSelected) then
-      OnClassSelected(Self);
-  end;
-end;
-
-procedure TComponentPalette.ComponentBtnMouseUp(Sender: TObject; Button: TMouseButton;
-  Shift: TShiftState; X, Y: Integer);
-begin
-   { If the visual state is down, but internal "no selection" then
-    just do visual unselection of all buttons
-    This trick is for double-click handling (to unselect the button visually ). }
-  if ((Sender as TCustomSpeedButton).Down) and (Selected = Nil) then
-    UnselectAllButtons;
-end;
-
-procedure TComponentPalette.ComponentBtnDblClick(Sender: TObject);
-var
-  TypeClass: TComponentClass;
-  ParentComp: TComponent;
-  X, Y: integer;
-  AComponent: TComponent;
-  DisableAutoSize: Boolean;
-begin
-  //debugln('TComponentPalette.ComponentBtnDblClick ',TComponent(Sender).Name);
-  if SelectAButton(TSpeedButton(Sender)) and (Selected<>nil) then begin
-    if FormEditingHook<>nil then begin
-
-      // get component class (e.g. display dialog to select TFrame)
-      TypeClass:=Selected.GetCreationClass;
-      if TypeClass=nil then exit;
-
-      ParentComp:=FormEditingHook.GetDefaultComponentParent(TypeClass);
-      if ParentComp=nil then exit;
-
-      if not FormEditingHook.GetDefaultComponentPosition(TypeClass,ParentComp,X,Y)
-      then exit;
-      //debugln('TComponentPalette.ComponentBtnDblClick ',dbgsName(Sender),' ',dbgs(X),',',dbgs(Y));
-
-      DisableAutoSize:=true;
-      AComponent:=FormEditingHook.CreateComponent(ParentComp,TypeClass,'',X,Y,0,0,
-        DisableAutoSize);
-      if AComponent<>nil then begin
-        if DisableAutoSize and (AComponent is TControl) then
-          TControl(AComponent).EnableAutoSizing{$IFDEF DebugDisableAutoSizing}('TComponentPalette.ComponentBtnDblClick'){$ENDIF};
-        GlobalDesignHook.PersistentAdded(AComponent,true);
-      end;
-    end;
-  end;
-  Selected:=nil;
-  if Assigned(OnClassSelected) then
-    OnClassSelected(Self);
-end;
-
-// unselect all other buttons on all other PageControl pages
-procedure TComponentPalette.UnselectAllButtons;
-var
-  i: Integer;
-  CurPage: TBaseComponentPage;
-  SelectButtonOnPage: TSpeedButton;
-begin
-  for i:=0 to Pages.Count-1 do begin
-    CurPage:=Pages[i];
-    if (Selected=nil) or (Selected.RealPage<>CurPage) then begin
-      SelectButtonOnPage:=TSpeedButton(TComponentPage(CurPage).SelectButton);
-      if SelectButtonOnPage<>nil then
-        SelectButtonOnPage.Down:=true;
-    end;
-  end;
-end;
-
-procedure TComponentPalette.SelectionWasChanged;
-var
-  Sheet: TTabSheet;
-  Btn: TSpeedButton;
-begin
-  if FPageControl=nil then exit;
-  UnselectAllButtons;
-  if Selected=nil then exit;
-  Assert(Assigned(Selected.RealPage), 'TComponentPalette.SelectionWasChanged: Selected.RealPage = Nil.');
-  Sheet:=TComponentPage(Selected.RealPage).PageComponent as TTabSheet;
-  {$IFDEF VerboseComponentPalette}
-  DebugLn(['TComponentPalette.SelectionWasChanged: Setting FPageControl.ActivePage index ',Sheet.PageIndex]);
-  {$ENDIF}
-  // Switch to the new page
-  FPageControl.ActivePage:=Sheet;
-  // Build the GUI layout for this page if not done yet.
-  Btn:=TSpeedButton(fComponentButtons[Selected.ComponentClass]);
-  if Btn=nil then
-    ReAlignButtons(FPageControl.ActivePage);
-  // Select button
-  Btn:=TSpeedButton(fComponentButtons[Selected.ComponentClass]);  //find again!
-  if Btn<>nil then
-    Btn.Down:=true;
-end;
-
-procedure TComponentPalette.CreatePopupMenu;
-var
-  MenuItem: TMenuItem;
-begin
-  if PopupMenu<>nil then exit;
-  PopupMenu:=TPopupMenu.Create(nil);
-  PopupMenu.OnPopup:=@PopupMenuPopup;
-  PopupMenu.Name:='ComponentPopupMenu';
-  PopupMenu.Images:=IDEImages.Images_16;
-
-  OpenPackageMenuItem:=TMenuItem.Create(PopupMenu);
-  with OpenPackageMenuItem do begin
-    Name:='OpenPackageMenuItem';
-    Caption:=lisCompPalOpenPackage;
-    OnClick:=@OpenPackageClicked;
-  end;
-  PopupMenu.Items.Add(OpenPackageMenuItem);
-
-  OpenUnitMenuItem:=TMenuItem.Create(PopupMenu);
-  with OpenUnitMenuItem do begin
-    Name:='OpenUnitMenuItem';
-    Caption:=lisCompPalOpenUnit;
-    OnClick:=@OpenUnitClicked;
-  end;
-  PopupMenu.Items.Add(OpenUnitMenuItem);
-
-  PopupMenu.Items.AddSeparator;
-
-  MenuItem:=TMenuItem.Create(PopupMenu);
-  with MenuItem do begin
-    Name:='ComponentListMenuItem';
-    Caption:=lisCompPalComponentList;
-    OnClick:=@ComponentListClicked;
-  end;
-  PopupMenu.Items.Add(MenuItem);
-
-  MenuItem:=TMenuItem.Create(PopupMenu);
-  with MenuItem do begin
-    Name:='OptionsMenuItem';
-    Caption:=lisMenuGeneralOptions;
-    OnClick:=@OptionsClicked;
-    ImageIndex := IDEImages.LoadImage('menu_environment_options');
-  end;
-  PopupMenu.Items.Add(MenuItem);
-end;
-
-procedure TComponentPalette.OnPageMouseWheel(Sender: TObject; Shift: TShiftState;
-      WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
-begin
-  if (WheelDelta > 0) then
-  begin
-    if (PageControl.ActivePageIndex > 0) then
-    begin
-      PageControl.ActivePageIndex := PageControl.ActivePageIndex - 1;
-      PageControl.OnChange(PageControl);
-    end;
-  end else begin
-    if (PageControl.ActivePageIndex < PageControl.PageCount-1) then
-    begin
-      PageControl.ActivePageIndex := PageControl.ActivePageIndex + 1;
-      PageControl.OnChange(PageControl);
-    end;
-  end;
-  Handled := True;
-end;
-
-constructor TComponentPalette.Create;
-begin
-  inherited Create(EnvironmentGuiOpts.Desktop.ComponentPaletteOptions);
-  fComponentButtons:=TPointerToPointerTree.Create;
-  AddHandlerComponentAdded(@ComponentWasAdded);
-  AddHandlerSelectionChanged(@SelectionWasChanged);
-  ComponentPageClass := TComponentPage;   // Used by CreatePagesFromUserOrder
-end;
-
-destructor TComponentPalette.Destroy;
-var
-  AVLNode: TAVLTreeNode;
-  P2PItem: PPointerToPointerItem;
-begin
-  PageControl:=nil;
-  // Free SpeedButtons stored in the tree map.
-  AVLNode:=fComponentButtons.Tree.FindLowest;
-  while AVLNode<>nil do begin
-    P2PItem:=PPointerToPointerItem(AVLNode.Data);
-    TSpeedButton(P2PItem^.Value).Free;
-    AVLNode:=fComponentButtons.Tree.FindSuccessor(AVLNode);
-  end;
-  FreeAndNil(fComponentButtons);
-  FreeAndNil(fSelectButtonIcon);
-  FreeAndNil(PopupMenu);
-  FreeAndNil(PalettePopupMenu);
-  inherited Destroy;
-end;
-
-procedure TComponentPalette.BeginUpdate;
-begin
-  inc(FUpdateLock);
-end;
-
-procedure TComponentPalette.EndUpdate;
-begin
-  if FUpdateLock<=0 then
-    raise Exception.Create('TBaseComponentPalette.EndUpdate: FUpdateLock<=0');
-  dec(FUpdateLock);
-  if (FUpdateLock=0) and FChanged then
-    Update(False);
-end;
-
-function TComponentPalette.IsUpdateLocked: boolean;
-begin
-  Result:=FUpdateLock>0;
-end;
-
-procedure TComponentPalette.Update(ForceUpdateAll: Boolean);
-begin
-  if not (ForceUpdateAll or FChanged) then Exit;
-  inherited Update(ForceUpdateAll);
-  {$IFDEF VerboseComponentPalette}
-  DebugLn(['TComponentPalette.Update, fUpdatingPageControl=', fUpdatingPageControl,
-           ', ForceUpdateAll=', ForceUpdateAll, ', FChanged=', FChanged]);
-  {$ENDIF}
-  UpdateNoteBookButtons(ForceUpdateAll);
-  FChanged:=False;
-end;
-
-procedure TComponentPalette.ClearButtons;
-begin
-  if FPageControl<>nil then
-    FPageControl.DisableAlign;
-  Selected:=nil;
-  if PopupMenu<>nil then begin
-    PopupMenu.Free;
-    PopupMenu:=nil;
-    OpenPackageMenuItem:=nil;
-  end;
-  if FPageControl<>nil then
-    FPageControl.EnableAlign;
-end;
-
-procedure TComponentPalette.GetUnregisteredIcon(
-  var ImageList: TCustomImageList; var ImageIndex: TImageIndex);
-var
-  IL: TLCLGlyphs;
-begin
-  IL := IDEImages.Images_24;
-  ImageList := IL;
-  ImageIndex := IL.GetImageIndex('unregisteredcomponent');
-  if ImageIndex<0 then
-    ImageIndex := IL.GetImageIndex('default');
-end;
-
-function TComponentPalette.GetSelectButtonIcon: TCustomBitmap;
-begin
-  if fSelectButtonIcon=nil then 
-    fSelectButtonIcon := CreateBitmapFromResourceName(hInstance, 'tmouse');
-  Result:=fSelectButtonIcon;
-end;
-
-function TComponentPalette.SelectAButton(Button: TSpeedButton): boolean;
-var
-  NewComponent: TRegisteredComponent;
-begin
-  NewComponent := FindCompByButton(Button);
-  Selected := NewComponent;
-  Result := (Selected = NewComponent);
-end;
-
-procedure TComponentPalette.ComponentWasAdded(ALookupRoot, AComponent: TComponent;
-  ARegisteredComponent: TRegisteredComponent);
-begin
-  if not (ssShift in GetKeyShiftState) and (SelectionMode = csmSingle) then
-    Selected := nil;
-end;
-
-procedure TComponentPalette.DoChange;
-begin
-  if FUpdateLock>0 then
-    FChanged:=true
-  else
-    Update(False);
-end;
-
-procedure TComponentPalette.ReAlignButtons(aSheet: TCustomPage);
-var
-  PageInd: Integer;
-begin
-  if (aSheet=Nil) or not aSheet.Visible then
-    exit;
-  {$IFDEF VerboseComponentPalette}
-  DebugLn(['TComponentPalette.ReAlignButtons Visible="',aSheet.Caption,'", ClientWidth=',aSheet.ClientWidth]);
-  {$ENDIF}
-  PageInd:=IndexOfPageComponent(aSheet);
-  if PageInd>=0 then
-    TComponentPage(Pages[PageInd]).ReAlignButtons;
-end;
-
-procedure TComponentPalette.RemoveUnneededPage(aSheet: TCustomPage);
-var
-  PageInd: Integer;
-begin
-  PageInd:=IndexOfPageComponent(aSheet);
-  if (PageInd>=0) and Pages[PageInd].Visible then
-    Exit;
-  // page is not needed anymore => delete
-  if PageInd>=0 then
-    TComponentPage(Pages[PageInd]).RemoveSheet;
-  if aSheet=fOldActivePage then
-    fOldActivePage:=nil;
-  aSheet.Visible:=false;
-  {$IFDEF VerboseComponentPalette}
-  if aSheet.Caption = CompPalVerbPgName then
-    DebugLn(['TComponentPalette.RemoveUnneededPage: Removing Page=', aSheet.Caption, ', index=', PageInd]);
-  {$ENDIF}
-  Application.ReleaseComponent(aSheet);
-end;
-
-procedure TComponentPalette.UpdateNoteBookButtons(ForceUpdateAll: Boolean);
-var
-  i: Integer;
-  Pg: TComponentPage;
-begin
-  if fUpdatingPageControl then exit;
-  Assert(not IsUpdateLocked, 'TComponentPalette.UpdateNoteBookButtons: IsUpdateLocked');
-  if FPageControl=Nil then exit;
-  // lock
-  fUpdatingPageControl:=true;
-  FPageControl.DisableAlign;
-  try
-    fOldActivePage:=FPageControl.ActivePage;
-    CreatePopupMenu;
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPalette.UpdateNoteBookButtons: FPageCount before=', FPageControl.PageCount]);
-    {$ENDIF}
-    // remove every page in the PageControl without a visible page
-    for i:=FPageControl.PageCount-1 downto 0 do
-      RemoveUnneededPage(FPageControl.Pages[i]);
-
-    {$IFDEF VerboseComponentPalette}
-    DebugLn(['TComponentPalette.UpdateNoteBookButtons: FPageCount after=', FPageControl.PageCount,
-    ' PageCount=', Pages.count]);
-    {$ENDIF}
-
-    // Mark GUIs as not created. They will be created later when page gets selected.
-    for i := 0 to Pages.Count-1 do
-      TComponentPage(Pages[i]).fGuiCreated := False;
-
-    // insert a PageControl page for every visible palette page
-    fVisiblePageIndex := 0;
-    for i := 0 to Pages.Count-1 do
-    begin
-      // Pages and UserOrder.ComponentPages are now synchronized, same index applies.
-      Assert(Pages[i].PageName=UserOrder.ComponentPages[i],
-             'UpdateNoteBookButtons: Page names do not match.');
-      Pg := TComponentPage(Pages[i]);
-      {$IF DEFINED(LCLQt) OR DEFINED(LCLQt5) OR DEFINED(LCLQt6)}   // Qt has some problems in moving existing tabs!
-      if Assigned(Pg.PageComponent) then begin
-        Pg.PageComponent.Free;
-        Pg.RemoveSheet;
-      end;
-      {$ENDIF}
-      Pg.InsertVisiblePage(TRegisteredCompList(UserOrder.ComponentPages.Objects[i]));
-      {$IFDEF VerboseComponentPalette}
-      DebugLn(['TComponentPalette.UpdateNoteBookButtons: PageIndex=', i, ' PageName=',Pages[i].PageName]);
-      {$ENDIF}
-    end;
-
-    // OldActivePage can be invalid if a user defined page is just deleted.
-    if Assigned(fOldActivePage) and (FPageControl.IndexOf(fOldActivePage) = -1) then
-      fOldActivePage := Nil;
-    for i := Pages.Count-1 downto 0 do
-    begin
-      Pg := TComponentPage(Pages[i]);
-      // During IDE start create GUI only for the active page.
-      if ((fOldActivePage=Nil) and (i=0))  // First page is activated by default.
-      or (Pg.PageComponent=fOldActivePage) // Previous active page will be restored.
-      or (ForceUpdateAll) then             // Forced after changing configuration.
-        Pg.ReAlignButtons;
-    end;
-    // restore active page
-    if Assigned(fOldActivePage) then
-      FPageControl.ActivePage:=fOldActivePage
-    else if FPageControl.PageCount>0 then
-      FPageControl.PageIndex:=0;
-  finally
-    // unlock
-    fUpdatingPageControl:=false;
-    FPageControl.EnableAlign;
-  end;
-end;
-
-procedure TComponentPalette.GetNonVisualCompIcon(Sender: TObject;
-  AComponent: TComponent; var ImageList: TCustomImageList;
-  var ImageIndex: TImageIndex);
-var
-  ARegComp: TRegisteredComponent;
-begin
-  if AComponent<>nil then
-    ARegComp:=FindRegComponent(AComponent.ClassType)
-  else
-    ARegComp:=nil;
-  if ARegComp<>nil then
-  begin
-    ImageList := TPaletteComponent(ARegComp).Images;
-    ImageIndex := TPaletteComponent(ARegComp).ImageIndex;
-  end else
-  begin
-    GetUnregisteredIcon(ImageList, ImageIndex);
-  end;
-end;
-
-function TComponentPalette.IndexOfPageComponent(AComponent: TComponent): integer;
-begin
-  if AComponent<>nil then begin
-    Result:=Pages.Count-1;
-    while (Result>=0) and (TComponentPage(Pages[Result]).PageComponent<>AComponent) do
-      dec(Result);
-  end else
-    Result:=-1;
-end;
-
-function TComponentPalette.FindCompByButton(Button: TSpeedButton): TRegisteredComponent;
-var
-  CompClass: TComponentClass;
-begin
-  CompClass := TComponentClass(fComponentButtons.FindByValue(Button));
-  if Assigned(CompClass) then
-    Result := FindRegComponent(CompClass)
-  else
-    Result := nil;
-end;
-
-function TComponentPalette.FindPkgCompByButton(Button: TComponent): TPkgComponent;
-begin
-  Result := TPkgComponent(FindCompByButton(TSpeedButton(Button)));
-end;
-
-initialization
-  PkgComponentClass := TPaletteComponent;
 
 end.
-
